@@ -1,0 +1,91 @@
+name: Freshness
+
+# Rebuilds a PHP version as soon as any package in its published images has a
+# newer version upstream (Debian, Sury, nginx.org). The weekly cron in each
+# php{ver}.yml stays as a safety net.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ 'develop' ]
+    paths:
+      - '.github/workflows/freshness.yml'
+  schedule:
+    - cron: '0 4 * * *'  # Run daily at 04:00 UTC, kept enabled by keepalive.yml
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+
+  check:
+
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        php: [ '8.1', '8.2', '8.3', '8.4', '8.5' ]
+
+    steps:
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: 'arm64'
+
+      - name: Check for upgradable packages
+        id: check
+        env:
+          PHP_VERSION: ${{ matrix.php }}
+        run: |
+          drift=false
+          failed=false
+          echo "### PHP $PHP_VERSION" >> "$GITHUB_STEP_SUMMARY"
+          for variant in php-fpm php-fpm-apache2 php-fpm-nginx; do
+            image="fgebauer/$variant:$PHP_VERSION"
+            for arch in amd64 arm64; do
+              if ! pkgs=$(docker run --rm --pull always --quiet \
+                    --platform "linux/$arch" --entrypoint bash "$image" -c \
+                    'set -o pipefail; apt-get -qq update >/dev/null &&
+                     apt list --upgradable 2>/dev/null | tail -n +2'); then
+                echo "::error::$image ($arch): pull or apt-get update failed"
+                echo "- \`$image\` $arch: **check failed**" >> "$GITHUB_STEP_SUMMARY"
+                failed=true
+              elif [ -n "$pkgs" ]; then
+                echo "::notice::$image ($arch) has upgradable packages"
+                # shellcheck disable=SC2016  # backticks are Markdown
+                printf -- '- `%s` %s: upgradable\n```\n%s\n```\n' \
+                  "$image" "$arch" "$pkgs" >> "$GITHUB_STEP_SUMMARY"
+                drift=true
+              else
+                echo "- \`$image\` $arch: up to date" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            done
+            docker image rm "$image" >/dev/null 2>&1 || true
+          done
+          echo "drift=$drift" >> "$GITHUB_OUTPUT"
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger rebuild
+        if: steps.check.outputs.drift == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW: php${{ matrix.php }}.yml
+        run: |
+          active=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$WORKFLOW" \
+            --json status --jq '[.[] | select(.status != "completed")] | length')
+          if [ "$active" -gt 0 ]; then
+            echo "$WORKFLOW already has $active active run(s), not triggering" \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh workflow run "$WORKFLOW" --repo "$GITHUB_REPOSITORY" --ref develop
+          echo "Triggered $WORKFLOW" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Report check errors
+        if: steps.check.outputs.failed == 'true'
+        run: |
+          echo "::error::Some images could not be checked, see the job summary"
+          exit 1
