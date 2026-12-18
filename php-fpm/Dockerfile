@@ -26,7 +26,9 @@ ENV LC_ALL en_US.UTF-8
 ENV LANG en_US.UTF-8
 ENV LANGUAGE en_US:en
 
-RUN apt -qq update
+# Pull in Debian security updates for packages already in the base image;
+# debian:bookworm-slim is only refreshed every few weeks.
+RUN apt -qq update && apt -qq -y upgrade
 RUN apt -qq install --no-install-recommends --no-install-suggests -y \
     lsb-release \
     tzdata \
